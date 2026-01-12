@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Catur Online – Full Chess</title>
+
+<!-- Chessboard CSS -->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.css">
+
+<style>
+body { margin:0; font-family:sans-serif; background:#121212; color:#fff; text-align:center; }
+h1 { margin-top:15px; }
+input, button { padding:10px; margin:5px; border:none; border-radius:6px; font-size:16px; }
+button { background:#2ecc71; color:#000; font-weight:bold; cursor:pointer; }
+#login, #game { max-width:400px; margin:auto; margin-top:20px; }
+#game { display:none; }
+#board { width:90vw; max-width:400px; margin:15px auto; }
+#status { margin:10px; font-weight:bold; }
+#chatbox { text-align:left; background:#222; padding:8px; height:150px; overflow-y:auto; margin:10px auto; max-width:400px; }
+.move-highlight { background: orange !important; }
+</style>
+</head>
+<body>
+
+<h1>Catur Online</h1>
+
+<div id="login">
+  <input id="nameInput" placeholder="Nama">
+  <input id="email" placeholder="Email">
+  <input id="password" type="password" placeholder="Password (min 6)">
+  <br>
+  <button id="loginBtn">Masuk / Daftar</button>
+  <div id="loginError" style="color:red"></div>
+</div>
+
+<div id="game">
+  <div id="status">Menunggu lawan...</div>
+  <div id="board"></div>
+  <button onclick="restartGame()" style="background:#e74c3c">Restart Game</button>
+
+  <div id="chatbox"></div>
+  <input id="chatInput" placeholder="Chat..." style="width:70%;">
+  <button onclick="sendChat()">Kirim</button>
+  <br>
+  <button onclick="logout()" style="background:#777">Logout</button>
+</div>
+
+<!-- Firebase -->
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+
+<!-- Chess JS + Chessboard JS -->
+<script src="https://cdn.jsdelivr.net/npm/chess.js@1.0.0/chess.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chessboardjs@1.0.0/dist/chessboard-1.0.0.min.js"></script>
+
+<!-- Audio -->
+<audio id="moveSound" src="https://freesound.org/data/previews/341/341695_6247351-lq.mp3"></audio>
+<audio id="checkSound" src="https://freesound.org/data/previews/256/256113_3263906-lq.mp3"></audio>
+<audio id="checkmateSound" src="https://freesound.org/data/previews/331/331912_3248240-lq.mp3"></audio>
+
+<script>
+// ====== FIREBASE ======
+const firebaseConfig = {
+  apiKey: "AIzaSyDnQwsg1aKKG38RjrPGoh5593eU6nO7Be4",
+  authDomain: "catur2.firebaseapp.com",
+  databaseURL: "https://catur2-default-rtdb.firebaseio.com",
+  projectId: "catur2",
+  storageBucket: "catur2.appspot.com",
+  messagingSenderId: "59572057774",
+  appId: "1:59572057774:web:1e6426fa435811e8ea5f3f",
+  measurementId: "G-QQ1WN6N31S"
+};
+firebase.initializeApp(firebaseConfig);
+const auth = firebase.auth();
+const db = firebase.database();
+
+// ====== GLOBAL VAR ======
+let chess = new Chess();
+let board = null;
+let onlineRoom = null;
+let isOnline = false;
+let myColor = 'w';
+let lastMoveSquares = [];
+const moveSound = document.getElementById('moveSound');
+const checkSound = document.getElementById('checkSound');
+const checkmateSound = document.getElementById('checkmateSound');
+
+// ====== DOM ======
+const loginDiv = document.getElementById('login');
+const gameDiv = document.getElementById('game');
+const statusDiv = document.getElementById('status');
+const chatbox = document.getElementById('chatbox');
+const chatInput = document.getElementById('chatInput');
+const loginError = document.getElementById('loginError');
+
+// ====== LOGIN ======
+document.getElementById('loginBtn').onclick = async () => {
+  const name = document.getElementById('nameInput').value.trim();
+  const email = document.getElementById('email').value.trim();
+  const password = document.getElementById('password').value.trim();
+
+  if(!name || !email || !password) return loginError.textContent="Lengkapi semua field";
+  try {
+    const res = await auth.signInWithEmailAndPassword(email,password);
+    afterLogin(res.user,name);
+  } catch {
+    try {
+      const res = await auth.createUserWithEmailAndPassword(email,password);
+      afterLogin(res.user,name);
+    } catch(err){
+      loginError.textContent = err.message;
+    }
+  }
+}
+
+function afterLogin(user,name){
+  db.ref('users/'+user.uid).set({name});
+  loginDiv.style.display = 'none';
+  gameDiv.style.display = 'block';
+  startOnline();
+}
+
+// ====== ONLINE GAME ======
+async function startOnline(){
+  isOnline = true;
+  onlineRoom = prompt('Masukkan nama room:');
+  if(!onlineRoom) onlineRoom='room1';
+  myColor = prompt('Pilih warna (w/h): w=Putih, h=Hitam')||'w';
+
+  const roomRef = db.ref('rooms/'+onlineRoom);
+  const snap = await roomRef.once('value');
+  if(!snap.exists()) roomRef.set({fen:chess.fen(), turn:'w', chat:{}});
+
+  board = Chessboard('board',{
+    draggable:true,
+    position:chess.fen(),
+    orientation: myColor==='w'?'white':'black',
+    onDragStart:(source,piece,position,orientation)=>{
+      return chess.turn()===myColor && !chess.game_over();
+    },
+    onDrop:(source,target)=>{
+      const move = chess.move({from:source,to:target,promotion:'q'});
+      if(move===null) return 'snapback';
+      highlightMove(move);
+      playMoveSound();
+      if(chess.in_check()) playCheckSound();
+      if(chess.in_checkmate()) playCheckmateSound();
+      roomRef.update({fen:chess.fen(), turn:chess.turn()});
+    }
+  });
+
+  roomRef.on('value',snap=>{
+    const data = snap.val();
+    if(!data) return;
+    chess.load(data.fen);
+    board.position(chess.fen());
+    updateStatus(data.turn);
+
+    // highlight last move
+    const moves = chess.history({verbose:true});
+    if(moves.length>0) highlightMove(moves[moves.length-1]);
+
+    // chat
+    chatbox.innerHTML='';
+    if(data.chat) Object.values(data.chat).forEach(msg=>addChat(msg));
+  });
+}
+
+// ====== HIGHLIGHT & SOUND ======
+function highlightMove(move){
+  lastMoveSquares.forEach(sq=>{
+    const el = document.querySelector('.square-'+sq);
+    if(el) el.classList.remove('move-highlight');
+  });
+  lastMoveSquares = [move.from, move.to];
+  lastMoveSquares.forEach(sq=>{
+    const el = document.querySelector('.square-'+sq);
+    if(el) el.classList.add('move-highlight');
+  });
+}
+
+function playMoveSound(){ moveSound.play(); }
+function playCheckSound(){ checkSound.play(); }
+function playCheckmateSound(){ checkmateSound.play(); }
+
+// ====== STATUS ======
+function updateStatus(turn){
+  if(chess.in_checkmate()) statusDiv.textContent = 'Skakmat! ' + (turn==='w'?'Hitam menang':'Putih menang');
+  else if(chess.in_draw()) statusDiv.textContent = 'Seri!';
+  else statusDiv.textContent = 'Giliran: ' + (turn==='w'?'Putih':'Hitam');
+}
+
+// ====== CHAT ======
+function sendChat(){
+  const txt = chatInput.value.trim();
+  if(!txt) return;
+  if(isOnline && onlineRoom){
+    db.ref('rooms/'+onlineRoom+'/chat').push(txt);
+  } else addChat('Lokal: '+txt);
+  chatInput.value='';
+}
+
+function addChat(msg){
+  chatbox.innerHTML += msg + "<br>";
+  chatbox.scrollTop = chatbox.scrollHeight;
+}
+
+// ====== RESTART ======
+function restartGame(){
+  if(isOnline && onlineRoom){
+    chess.reset();
+    db.ref('rooms/'+onlineRoom).set({fen:chess.fen(), turn:'w', chat:{}});
+  } else {
+    chess.reset();
+    board.position(chess.fen());
+    statusDiv.textContent='Giliran Putih';
+    chatbox.innerHTML='';
+  }
+}
+
+// ====== LOGOUT ======
+function logout(){
+  auth.signOut();
+  location.reload();
+}
+</script>
+
+</body>
+</html>
